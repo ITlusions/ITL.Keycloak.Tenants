@@ -1,0 +1,174 @@
+{{- if .Values.keycloakConfig.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keycloak-realm-config
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "-5"
+data:
+  itlusions-shared.yaml: |
+{{ .Files.Get "files/realm-config/itlusions-shared.yaml" | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: keycloak-config-{{ .Release.Revision }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  template:
+    spec:
+      serviceAccountName: keycloak-config
+      restartPolicy: Never
+      initContainers:
+        # Step 1a: kubectl-equipped - check whether bootstrap is even needed,
+        # and if so, read the one-time initial-admin credentials out to a
+        # shared file. The official Keycloak image (step 1b) has kcadm.sh
+        # but NOT kubectl - these can't be one container.
+        - name: read-bootstrap-creds
+          image: "{{ .Values.keycloakConfig.kubectlImage.repository }}:{{ .Values.keycloakConfig.kubectlImage.tag }}"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              ADMIN_SECRET="{{ include "itl.keycloak.tenants.crName" . }}-admin"
+
+              if kubectl get secret "$ADMIN_SECRET" -n {{ .Release.Namespace }} >/dev/null 2>&1; then
+                echo "admin secret already exists, nothing to bootstrap"
+                touch /shared/skip
+                exit 0
+              fi
+
+              INITIAL_SECRET="{{ include "itl.keycloak.tenants.crName" . }}-initial-admin"
+              kubectl get secret "$INITIAL_SECRET" -n {{ .Release.Namespace }} -o jsonpath='{.data.username}' | base64 -d > /shared/init-user
+              kubectl get secret "$INITIAL_SECRET" -n {{ .Release.Namespace }} -o jsonpath='{.data.password}' | base64 -d > /shared/init-pass
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+        # Step 1b: kcadm.sh - create the admin service-account client in
+        # Keycloak itself, using the credentials step 1a read out. Writes
+        # its generated client-id/secret back to the shared volume for step
+        # 1c to pick up - this container has no kubectl to write the Secret
+        # directly.
+        - name: create-admin-client
+          image: "{{ .Values.keycloak.image | default "quay.io/keycloak/keycloak:26.8.1" }}"
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              if [ -f /shared/skip ]; then
+                echo "skipping, admin secret already exists"
+                exit 0
+              fi
+
+              KC_URL="https://{{ .Values.keycloak.hostname.hostname }}"
+              INIT_USER=$(cat /shared/init-user)
+              INIT_PASS=$(cat /shared/init-pass)
+
+              /opt/keycloak/bin/kcadm.sh config credentials \
+                --server "$KC_URL" --realm master --user "$INIT_USER" --password "$INIT_PASS" \
+                --config /tmp/kcadm.config
+
+              CLIENT_UUID=$(/opt/keycloak/bin/kcadm.sh create clients -r master \
+                --config /tmp/kcadm.config \
+                -s clientId=itl-keycloak-admin-service \
+                -s enabled=true \
+                -s publicClient=false \
+                -s serviceAccountsEnabled=true \
+                -s standardFlowEnabled=false \
+                -i)
+
+              SA_USER_ID=$(/opt/keycloak/bin/kcadm.sh get "clients/$CLIENT_UUID/service-account-user" -r master --config /tmp/kcadm.config --fields id --format csv --noquotes)
+
+              # Scope to itlusions-realm management only, not a global master
+              # superadmin - see ITL.K8s/docs/3-authentication/3.3-hubble-ui-oidc-plan.md's
+              # sibling decision for the same narrow-scoping reasoning.
+              /opt/keycloak/bin/kcadm.sh add-roles -r master --config /tmp/kcadm.config \
+                --uusername "$SA_USER_ID" --cclientid itlusions-realm --rolename realm-admin \
+                || echo "WARNING: role assignment failed - verify itlusions-realm client exists and retry by hand, see README"
+
+              /opt/keycloak/bin/kcadm.sh get "clients/$CLIENT_UUID/client-secret" -r master --config /tmp/kcadm.config --fields value --format csv --noquotes > /shared/admin-client-secret
+              echo -n "itl-keycloak-admin-service" > /shared/admin-client-id
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+            - name: tmp
+              mountPath: /tmp
+        # Step 1c: kubectl-equipped again - write the Secret the Operator's
+        # client-admin-api:v2 controller (and this chart's own step 2 below)
+        # both read.
+        - name: write-admin-secret
+          image: "{{ .Values.keycloakConfig.kubectlImage.repository }}:{{ .Values.keycloakConfig.kubectlImage.tag }}"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              if [ -f /shared/skip ]; then
+                echo "skipping, admin secret already exists"
+                exit 0
+              fi
+              kubectl create secret generic "{{ include "itl.keycloak.tenants.crName" . }}-admin" -n {{ .Release.Namespace }} \
+                --from-literal=client-id="$(cat /shared/admin-client-id)" \
+                --from-literal=client-secret="$(cat /shared/admin-client-secret)"
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+        # Step 2: apply realm-wide shared config (groups, the headplane-role
+        # client scope) idempotently. Does NOT touch per-app clients - see
+        # this file's own header comment and the chart README.
+        - name: apply-realm-config
+          image: "{{ .Values.keycloakConfig.image.repository }}:{{ .Values.keycloakConfig.image.tag }}"
+          env:
+            - name: KEYCLOAK_URL
+              value: "https://{{ .Values.keycloak.hostname.hostname }}"
+            - name: KEYCLOAK_GRANTTYPE
+              value: "client_credentials"
+            - name: KEYCLOAK_CLIENTID
+              valueFrom:
+                secretKeyRef:
+                  name: "{{ include "itl.keycloak.tenants.crName" . }}-admin"
+                  key: client-id
+            - name: KEYCLOAK_CLIENTSECRET
+              valueFrom:
+                secretKeyRef:
+                  name: "{{ include "itl.keycloak.tenants.crName" . }}-admin"
+                  key: client-secret
+            - name: KEYCLOAK_LOGINREALM
+              value: "master"
+            - name: IMPORT_FILES_LOCATIONS
+              value: "/config/*"
+            # Without this, keycloak-config-cli treats ANY declared `groups:`
+            # list as the complete, authoritative set and deletes every
+            # other group in the realm - including ones it never created and
+            # has no business touching. Confirmed destructive live
+            # 2026-10-23: this deleted the pre-existing /itl-cluster-admin
+            # group (the one manifests/rbac/oidc-cluster-admin.yaml's
+            # ClusterRoleBinding grants cluster-admin to), locking the admin
+            # user out of kubectl until the group was manually recreated.
+            # no-delete makes this additive-only for groups, matching what
+            # this file's own groups: block was always supposed to do.
+            - name: IMPORT_MANAGED_GROUP
+              value: "no-delete"
+          volumeMounts:
+            - name: realm-config
+              mountPath: /config
+              readOnly: true
+      containers:
+        - name: done
+          image: busybox:1.37.0
+          command: ["sh", "-c", "echo keycloak-config job complete"]
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: shared
+          emptyDir: {}
+        - name: realm-config
+          configMap:
+            name: keycloak-realm-config
+{{- end }}

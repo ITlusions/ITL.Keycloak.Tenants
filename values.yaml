@@ -5,6 +5,27 @@
 modsecurity:
   enabled: true
 
+# Bootstraps the itl-keycloak-admin service-account credential (idempotent,
+# skips if it already exists) and applies realm-wide shared config (groups,
+# the headplane-role client scope) via keycloak-config-cli. See
+# templates/keycloak-config-job.yaml and files/realm-config/itlusions-shared.yaml.
+# Per-app OIDC clients are NOT managed here - each app's own chart owns its
+# own KeycloakOIDCClient CR.
+keycloakConfig:
+  enabled: true
+  image:
+    repository: adorsys/keycloak-config-cli
+    tag: "6.5.1-26"   # current as of 2026-10-23 per hub.docker.com/r/adorsys/keycloak-config-cli/tags, matches this cluster's live Keycloak 26.8.1 - re-check before deploying if this sits unreleased for a while
+  # Only needs `kubectl get/create secret` - any maintained small kubectl
+  # image works. bitnami/kubectl tried first and failed live (2026-10-24,
+  # ImagePullBackOff): Broadcom's 2025 changes pulled bitnami/kubectl's
+  # granular version tags from the free docker.io catalog - only `latest`
+  # remains there now, defeating the point of pinning a version at all.
+  # alpine/k8s actually has real per-version tags.
+  kubectlImage:
+    repository: alpine/k8s
+    tag: "1.37.1"   # confirmed real tag, matches this cluster's K8s v1.37.1 per ITL.K8s/docs/1-cluster/1.3-capabilities.md - verified against hub.docker.com/r/alpine/k8s/tags 2026-10-24
+
 # Keycloak Configuration
 keycloak:
   enabled: true
@@ -45,6 +66,33 @@ keycloak:
   #     mountPath: /opt/keycloak/providers/
   #     readOnly: false
 
+  # Database connection. Matches secret.yaml (auto-generated password) and
+  # pg.yaml's Service name. A tenant values file (tenants/*.yaml) may override
+  # this, but the chart must also work with just this base file.
+  db:
+    vendor: postgres
+    host: postgres-db
+    usernameSecret:
+      name: keycloak-db-secret
+      key: username
+    passwordSecret:
+      name: keycloak-db-secret
+      key: password
+
+  # client-admin-api:v2 added 2026-10-23: required for the Keycloak
+  # Operator's own KeycloakOIDCClient CRD to work at all - without it,
+  # every KeycloakOIDCClient CR fails reconciliation with "Cannot
+  # create/update because the server does not have client-admin-api:v2
+  # enabled" (confirmed live against ITL.Headscale/ITL.Headscale.UI's
+  # client CRs, both stuck in that exact error before this was added).
+  # First tried via spec.additionalOptions (name: features, value: ...) -
+  # that worked (Ready: True) but the Operator warned "You need to specify
+  # these fields as the first-class citizen of the CR: features", so this
+  # was switched to the dedicated spec.features field instead.
+  features:
+    enabled:
+      - client-admin-api:v2
+
 # Database Configuration  
 database:
   enabled: true
@@ -53,9 +101,11 @@ database:
   username: keycloak
   
   # Storage configuration
+  # ha-dbs-lh: Longhorn, 3 replicas, Retain policy - the class docs recommend
+  # for production databases (see ITL.K8s/docs/4-storage/4.1-storage-classes.md)
   storage:
     size: 20Gi
-    storageClass: ha-gen-lh
+    storageClass: ha-dbs-lh
     
   # Resource limits
   resources:

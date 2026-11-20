@@ -21,13 +21,19 @@ spec:
               name: pgdata
           env:
             - name: POSTGRES_USER
-              value: error
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-db-secret
+                  key: username
             - name: POSTGRES_PASSWORD
-              value: error
+              valueFrom:
+                secretKeyRef:
+                  name: keycloak-db-secret
+                  key: password
             - name: PGDATA
               value: /data/pgdata
             - name: POSTGRES_DB
-              value: keycloak
+              value: {{ .Values.database.name | default "keycloak" }}
           resources:
             requests:
               cpu: 100m
@@ -42,10 +48,10 @@ spec:
         name: pgdata
       spec:
         accessModes: [ "ReadWriteOnce" ]
-        storageClassName: openebs-hostpath
+        storageClassName: {{ .Values.database.storage.storageClass | default "ha-dbs-lh" }}
         resources:
           requests:
-            storage: 8Gi
+            storage: {{ .Values.database.storage.size | default "20Gi" }}
         volumeMode: Filesystem
 ---
 apiVersion: v1

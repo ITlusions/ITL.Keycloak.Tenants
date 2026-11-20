@@ -33,18 +33,14 @@ certificate:
 
 ingress:
   enabled: true
-  className: "traefik"
+  className: "itl-traefik"
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: websecure  # Specify entry points
-    ingressClassName: "traefik"
+    ingressClassName: "itl-traefik"
     #cert-manager.io/cluster-issuer: "letsencrypt-issuer"
   hosts:
     - host: sts.dev.itlusions.com
       paths:
         - path: /
           pathType: ImplementationSpecific
-  tls:
-    - secretName: itl-keycloak-tenants-itlkc01-dev-tls
-      hosts:
-        - sts.dev.itlusions.com
 
