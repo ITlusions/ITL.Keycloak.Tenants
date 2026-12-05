@@ -18,13 +18,19 @@ metadata:
     helm.sh/hook-weight: "-10"
 rules:
   # Deliberately scoped to THIS namespace only - read the one-time bootstrap
-  # secret, read/create the persistent admin secret. No RBAC into any other
+  # secret and the persistent identity secrets this job manages, and
+  # create/update (self-heal) those same ones. No RBAC into any other
   # namespace - see this chart's README for why per-app client secrets
   # (headscale-oidc-secret etc.) are NOT this Job's responsibility.
   - apiGroups: [""]
     resources: ["secrets"]
-    resourceNames: ["{{ include "itl.keycloak.tenants.crName" . }}-initial-admin", "{{ include "itl.keycloak.tenants.crName" . }}-admin"]
-    verbs: ["get"]
+    resourceNames:
+      - "{{ include "itl.keycloak.tenants.crName" . }}-initial-admin"
+      - "{{ include "itl.keycloak.tenants.crName" . }}-admin"
+      - "{{ .Values.keycloakConfig.standardAdmin.secretName | default (printf "%s-standard-admin" (include "itl.keycloak.tenants.crName" .)) }}"
+      - "{{ .Values.keycloakConfig.breakglass.secretName | default (printf "%s-breakglass" (include "itl.keycloak.tenants.crName" .)) }}"
+      - "{{ .Values.keycloakConfig.kccli.secretName | default (printf "%s-kccli" (include "itl.keycloak.tenants.crName" .)) }}"
+    verbs: ["get", "update", "patch"]
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create"]
